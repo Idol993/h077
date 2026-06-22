@@ -31,12 +31,28 @@ class RiskLevel(str, Enum):
     BLOCK = "block"
 
 
+RISK_LEVEL_LABELS = {
+    RiskLevel.LOW: "低风险",
+    RiskLevel.MEDIUM: "中风险",
+    RiskLevel.HIGH: "高风险",
+    RiskLevel.BLOCK: "拦截",
+}
+
+
 class HitItem(BaseModel):
-    word: str = Field(..., description="命中的敏感词或变体")
+    word: str = Field(..., description="命中的原文片段（含变体）")
+    canonical_word: str = Field(
+        ..., description="命中的规范词（词表中的标准词）"
+    )
     category: Category = Field(..., description="敏感分类")
-    position: int = Field(..., ge=0, description="命中位置（字符索引）")
+    position: int = Field(..., ge=0, description="命中位置（原文中的字符索引）")
+    length: int = Field(..., ge=1, description="命中片段在原文中的长度")
     source: Optional[str] = Field(
         None, description="匹配来源: trie / ac / semantic"
+    )
+    match_type: Optional[str] = Field(
+        None,
+        description="匹配类型: exact(精确) / homophonic(谐音) / split(拆字) / semantic(语义) / initials(首字母)",
     )
     similarity: Optional[float] = Field(
         None, ge=0.0, le=1.0, description="语义相似度（仅semantic层有值）"
@@ -109,6 +125,82 @@ class CategoryStat(BaseModel):
     block_count: int
 
 
+class BatchImportItem(BaseModel):
+    word: str = Field(..., min_length=1, max_length=100, description="敏感词")
+    category: Category
+    level: RiskLevel = RiskLevel.MEDIUM
+    layer: str = Field("trie", pattern="^(trie|ac|semantic|all)$")
+    enabled: bool = True
+    sample_sentences: Optional[List[str]] = Field(
+        None, description="样例句（用于语义层预编码）", max_length=20
+    )
+
+
+class BatchImportError(BaseModel):
+    index: int
+    word: str
+    error: str
+
+
+class BatchImportRequest(BaseModel):
+    items: List[BatchImportItem] = Field(
+        ..., min_length=1, max_length=1000, description="批量导入的词表项"
+    )
+    skip_duplicates: bool = Field(
+        False, description="遇到重复词是否跳过（否则整批失败）"
+    )
+
+
+class BatchImportResponse(BaseModel):
+    success_count: int
+    failed_count: int
+    errors: List[BatchImportError]
+    version: int
+
+
+class BatchToggleRequest(BaseModel):
+    ids: List[int] = Field(..., min_length=1, max_length=1000)
+    enabled: bool
+
+
+class BatchToggleResponse(BaseModel):
+    updated_count: int
+    not_found_ids: List[int]
+    version: int
+
+
+class BlacklistExportItem(BaseModel):
+    word: str
+    category: Category
+    level: RiskLevel
+    layer: str
+    enabled: bool
+
+
+class TopHitWord(BaseModel):
+    word: str
+    canonical_word: str
+    category: Category
+    label: str
+    hit_count: int
+    block_count: int
+
+
+class RiskDistribution(BaseModel):
+    level: RiskLevel
+    label: str
+    count: int
+    ratio: float
+
+
+class ProcessingStats(BaseModel):
+    avg_processing_ms: float
+    p50_processing_ms: float
+    p95_processing_ms: float
+    p99_processing_ms: float
+    total_samples: int
+
+
 class StatsTimeseriesPoint(BaseModel):
     timestamp: str = Field(..., description="时间点 ISO格式")
     total: int = Field(0, description="总请求数")
@@ -119,6 +211,8 @@ class StatsTimeseriesPoint(BaseModel):
         default_factory=dict,
         description="各分类命中量 {category: count}",
     )
+    avg_processing_ms: Optional[float] = Field(None)
+    p95_processing_ms: Optional[float] = Field(None)
 
 
 class StatsResponse(BaseModel):
@@ -133,6 +227,15 @@ class StatsResponse(BaseModel):
     granularity: str = Field(
         ..., description="时间粒度: hour / day"
     )
+    top_hit_words: List[TopHitWord] = Field(
+        default_factory=list, description="TOP命中词（默认前20）"
+    )
+    risk_distribution: List[RiskDistribution] = Field(
+        default_factory=list, description="各风险等级占比"
+    )
+    processing_stats: Optional[ProcessingStats] = Field(
+        None, description="处理耗时统计"
+    )
 
 
 class ModerationLog(BaseModel):
@@ -143,4 +246,6 @@ class ModerationLog(BaseModel):
     passed: bool
     risk_level: RiskLevel
     hit_categories: List[Category]
+    hit_words: Optional[List[str]] = None
+    processing_ms: Optional[float] = None
     created_at: Optional[datetime]

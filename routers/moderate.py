@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from typing import List
+from typing import List, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -20,6 +20,8 @@ from services.blacklist_service import BlacklistService
 router = APIRouter(prefix="/api/v1", tags=["moderation"])
 
 SEMANTIC_TIMEOUT_MS = 30.0
+SEMANTIC_THRESHOLD_LOW = 0.82
+SEMANTIC_THRESHOLD_HIGH = 0.90
 
 
 def _get_service(request: Request) -> BlacklistService:
@@ -35,12 +37,12 @@ def _merge_hits(*hit_lists: List[HitItem]) -> List[HitItem]:
     if len(merged) <= 1:
         return merged
 
-    merged.sort(key=lambda h: (h.position, -len(h.word), _source_priority(h.source)))
+    merged.sort(key=lambda h: (h.position, -h.length, _match_priority(h)))
 
     result: List[HitItem] = []
     covered_end = -1
     for hit in merged:
-        end = hit.position + len(hit.word.replace("(谐音)", "").replace("(拆字)", "").replace("(语义)", ""))
+        end = hit.position + hit.length
         if hit.position >= covered_end:
             result.append(hit)
             covered_end = max(covered_end, end)
@@ -48,7 +50,7 @@ def _merge_hits(*hit_lists: List[HitItem]) -> List[HitItem]:
             dup = False
             for existing in result:
                 same_cat = existing.category == hit.category
-                same_word = _normalize_word(existing.word) == _normalize_word(hit.word)
+                same_word = existing.canonical_word == hit.canonical_word
                 if same_cat and same_word:
                     dup = True
                     break
@@ -58,19 +60,24 @@ def _merge_hits(*hit_lists: List[HitItem]) -> List[HitItem]:
     return result
 
 
-def _source_priority(source: str | None) -> int:
-    return {
+def _match_priority(hit: HitItem) -> int:
+    source_pri = {
         "trie": 0,
         "ac": 1,
         "semantic": 2,
         None: 99,
-    }.get(source or "", 99)
+    }.get(hit.source, 99)
 
+    type_pri = {
+        "exact": 0,
+        "split": 1,
+        "homophonic": 2,
+        "initials": 3,
+        "semantic": 4,
+        None: 99,
+    }.get(hit.match_type, 99)
 
-def _normalize_word(word: str) -> str:
-    for suffix in ("(谐音)", "(拆字)", "(语义)"):
-        word = word.replace(suffix, "")
-    return word.strip()
+    return source_pri * 100 + type_pri
 
 
 def _compute_risk(hits: List[HitItem]) -> RiskLevel:
@@ -88,8 +95,16 @@ def _compute_risk(hits: List[HitItem]) -> RiskLevel:
     for h in hits:
         sim = getattr(h, "similarity", None)
         semantic = h.source == "semantic"
-        if semantic and sim is not None and sim < 0.90:
-            if sim >= 0.82:
+
+        if semantic and sim is not None:
+            if sim >= SEMANTIC_THRESHOLD_HIGH:
+                if h.category in high_risk_cats:
+                    has_block = True
+                elif h.category in insult_cats:
+                    has_high = True
+                else:
+                    has_medium = True
+            elif sim >= SEMANTIC_THRESHOLD_LOW:
                 has_medium = True
             continue
 
@@ -196,6 +211,10 @@ async def moderate(
     processing_ms = round((time.perf_counter() - start_ts) * 1000.0, 3)
 
     hit_categories: List[Category] = list({h.category for h in all_hits})
+    hit_words: List[Tuple[str, str, str]] = [
+        (h.word, h.canonical_word, h.category.value) for h in all_hits
+    ]
+
     try:
         await loop.run_in_executor(
             None,
@@ -204,6 +223,8 @@ async def moderate(
                 passed=passed,
                 risk_level=risk_level,
                 hit_categories=hit_categories,
+                hit_words=hit_words,
+                processing_ms=processing_ms,
                 request_id=request_id,
                 user_id=payload.user_id,
             ),

@@ -9,8 +9,13 @@ from models.schemas import (
     Category,
     CATEGORY_LABELS,
     CategoryStat,
+    ProcessingStats,
+    RiskDistribution,
+    RiskLevel,
+    RISK_LEVEL_LABELS,
     StatsResponse,
     StatsTimeseriesPoint,
+    TopHitWord,
 )
 from services.blacklist_service import BlacklistService
 
@@ -82,6 +87,7 @@ async def get_stats(
     granularity: Optional[str] = Query(
         None, regex="^(hour|day)$", description="时间粒度，默认自动"
     ),
+    top_n: int = Query(20, ge=1, le=100, description="TOP命中词数量"),
     service: BlacklistService = Depends(_get_service),
 ) -> StatsResponse:
     to_dt = _parse_iso(to) if to else datetime.now(timezone.utc)
@@ -110,11 +116,21 @@ async def get_stats(
     cat_hourly_rows = raw["category_hourly"]
     cat_aggregate = raw["category_aggregate"]
 
+    processing_hourly = service.get_hourly_processing(from_dt, to_dt)
+
     cat_by_hour: dict[str, dict[str, int]] = {}
     for r in cat_hourly_rows:
         hour_key = r["hour"]
         cat = r["category"]
         cat_by_hour.setdefault(hour_key, {})[cat] = r["hit_count"]
+
+    proc_by_hour: dict[str, dict] = {}
+    for r in processing_hourly:
+        hour_key = r["hour"]
+        proc_by_hour[hour_key] = {
+            "avg_ms": r["avg_ms"],
+            "p95_ms": r["p95_ms"],
+        }
 
     category_stats: list[CategoryStat] = []
     for cat in Category:
@@ -145,6 +161,7 @@ async def get_stats(
                 for c, v in by_cat.items()
                 if c in set(cc.value for cc in Category)
             }
+            proc = proc_by_hour.get(hour_key, {})
             timeseries.append(
                 StatsTimeseriesPoint(
                     timestamp=_format_ts(point),
@@ -153,6 +170,8 @@ async def get_stats(
                     blocked=blocked,
                     pass_rate=rate,
                     by_category=by_cat_labeled,
+                    avg_processing_ms=proc.get("avg_ms"),
+                    p95_processing_ms=proc.get("p95_ms"),
                 )
             )
     else:
@@ -164,6 +183,7 @@ async def get_stats(
                 "passed": 0,
                 "blocked": 0,
                 "by_category": {},
+                "proc_samples": [],
                 "point": point,
             }
 
@@ -183,6 +203,11 @@ async def get_stats(
                         label = CATEGORY_LABELS.get(Category(c), c)
                         bucket[label] = bucket.get(label, 0) + v
 
+        for hour_key, proc in proc_by_hour.items():
+            day_key = hour_key[:10]
+            if day_key in day_buckets:
+                day_buckets[day_key]["proc_samples"].append(proc)
+
         for point in time_points:
             day_key = point.strftime("%Y-%m-%d")
             d = day_buckets[day_key]
@@ -190,6 +215,16 @@ async def get_stats(
             passed = d["passed"]
             blocked = d["blocked"]
             rate = round(passed / total, 6) if total > 0 else 1.0
+
+            avg_ms = None
+            p95_ms = None
+            samples = d["proc_samples"]
+            if samples:
+                avg_ms = round(sum(s["avg_ms"] for s in samples if s.get("avg_ms") is not None) / len(samples), 3)
+                p95_values = [s["p95_ms"] for s in samples if s.get("p95_ms") is not None]
+                if p95_values:
+                    p95_ms = round(sum(p95_values) / len(p95_values), 3)
+
             timeseries.append(
                 StatsTimeseriesPoint(
                     timestamp=_format_ts(point),
@@ -198,8 +233,52 @@ async def get_stats(
                     blocked=blocked,
                     pass_rate=rate,
                     by_category=d["by_category"],
+                    avg_processing_ms=avg_ms,
+                    p95_processing_ms=p95_ms,
                 )
             )
+
+    top_hit_words_raw = service.get_top_hit_words(from_dt, to_dt, limit=top_n)
+    top_hit_words: list[TopHitWord] = []
+    for r in top_hit_words_raw:
+        cat = Category(r["category"])
+        top_hit_words.append(
+            TopHitWord(
+                word=r["word"],
+                canonical_word=r["canonical_word"],
+                category=cat,
+                label=CATEGORY_LABELS.get(cat, cat.value),
+                hit_count=int(r["hit_count"]),
+                block_count=int(r["block_count"]),
+            )
+        )
+
+    risk_dist_raw = service.get_risk_distribution(from_dt, to_dt)
+    risk_distribution: list[RiskDistribution] = []
+    total_count = sum(int(r["count"]) for r in risk_dist_raw)
+    for r in risk_dist_raw:
+        level = RiskLevel(r["level"])
+        count = int(r["count"])
+        ratio = round(count / total_count, 6) if total_count > 0 else 0.0
+        risk_distribution.append(
+            RiskDistribution(
+                level=level,
+                label=RISK_LEVEL_LABELS.get(level, level.value),
+                count=count,
+                ratio=ratio,
+            )
+        )
+
+    processing_stats_raw = service.get_processing_stats(from_dt, to_dt)
+    processing_stats: Optional[ProcessingStats] = None
+    if processing_stats_raw and processing_stats_raw.get("total_samples", 0) > 0:
+        processing_stats = ProcessingStats(
+            avg_processing_ms=round(processing_stats_raw["avg_ms"], 3),
+            p50_processing_ms=round(processing_stats_raw["p50_ms"], 3),
+            p95_processing_ms=round(processing_stats_raw["p95_ms"], 3),
+            p99_processing_ms=round(processing_stats_raw["p99_ms"], 3),
+            total_samples=int(processing_stats_raw["total_samples"]),
+        )
 
     return StatsResponse(
         from_=_format_ts(from_dt),
@@ -211,4 +290,7 @@ async def get_stats(
         category_stats=category_stats,
         timeseries=timeseries,
         granularity=granularity,
+        top_hit_words=top_hit_words,
+        risk_distribution=risk_distribution,
+        processing_stats=processing_stats,
     )

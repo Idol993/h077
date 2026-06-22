@@ -80,12 +80,16 @@ class TrieFilter:
                     longest_end = node
                     longest_len = j - i
             if longest_end is not None and longest_end.word is not None:
+                matched_text = text[i : i + longest_len]
                 hits.append(
                     HitItem(
-                        word=longest_end.word,
+                        word=matched_text,
+                        canonical_word=longest_end.word,
                         category=longest_end.category,
                         position=i,
+                        length=longest_len,
                         source="trie",
+                        match_type="exact",
                     )
                 )
                 i += longest_len
@@ -97,18 +101,16 @@ class TrieFilter:
     def _deduplicate(self, hits: List[HitItem]) -> List[HitItem]:
         if len(hits) <= 1:
             return hits
-        hits.sort(key=lambda h: (h.position, -len(h.word)))
+        hits.sort(key=lambda h: (h.position, -h.length))
         result: List[HitItem] = []
         covered_end = -1
         for hit in hits:
             if hit.position >= covered_end:
                 result.append(hit)
-                covered_end = hit.position + len(hit.word)
+                covered_end = hit.position + hit.length
             else:
                 existing = result[-1]
-                if hit.position == existing.position and len(hit.word) > len(
-                    existing.word
-                ):
+                if hit.position == existing.position and hit.length > existing.length:
                     result[-1] = hit
-                    covered_end = hit.position + len(hit.word)
+                    covered_end = hit.position + hit.length
         return result

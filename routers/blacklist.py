@@ -1,15 +1,25 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+import io
+import csv
 
 from models.schemas import (
+    BatchImportError,
+    BatchImportRequest,
+    BatchImportResponse,
+    BatchToggleRequest,
+    BatchToggleResponse,
     BlacklistCreateRequest,
+    BlacklistExportItem,
     BlacklistItem,
     BlacklistListResponse,
     BlacklistUpdateRequest,
     Category,
+    CATEGORY_LABELS,
 )
 from services.blacklist_service import BlacklistService
 
@@ -135,3 +145,92 @@ async def delete_blacklist_item(
             status_code=status.HTTP_404_NOT_FOUND, detail="item not found"
         )
     return None
+
+
+@router.post(
+    "/batch",
+    response_model=BatchImportResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="批量导入敏感词",
+    description="一次导入多条词，返回成功/失败明细。重复词、非法分类、空词会返回具体错误项。",
+)
+async def batch_import(
+    payload: BatchImportRequest,
+    service: BlacklistService = Depends(_get_service),
+) -> BatchImportResponse:
+    success_count, failed_count, errors = service.batch_import(
+        items=[
+            (
+                item.word,
+                item.category,
+                item.level,
+                item.layer,
+                item.enabled,
+                item.sample_sentences,
+            )
+            for item in payload.items
+        ],
+        skip_duplicates=payload.skip_duplicates,
+    )
+    return BatchImportResponse(
+        success_count=success_count,
+        failed_count=failed_count,
+        errors=[
+            BatchImportError(index=e[0], word=e[1], error=e[2]) for e in errors
+        ],
+        version=service.version,
+    )
+
+
+@router.get(
+    "/export",
+    summary="按分类导出词表（CSV格式）",
+    description="导出指定分类的词表，返回CSV文件下载。",
+)
+async def export_blacklist(
+    category: Optional[Category] = Query(None, description="按分类过滤，不填则导出全部"),
+    service: BlacklistService = Depends(_get_service),
+) -> StreamingResponse:
+    items: List[BlacklistExportItem] = service.export_items(category=category)
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["word", "category", "category_label", "level", "layer", "enabled"])
+    for item in items:
+        writer.writerow([
+            item.word,
+            item.category.value,
+            CATEGORY_LABELS.get(item.category, item.category.value),
+            item.level.value,
+            item.layer,
+            "true" if item.enabled else "false",
+        ])
+
+    buffer.seek(0)
+    filename = f"blacklist_export_{category.value if category else 'all'}.csv"
+    return StreamingResponse(
+        iter([buffer.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@router.patch(
+    "/batch-toggle",
+    response_model=BatchToggleResponse,
+    summary="批量启停词表项",
+    description="按ID列表批量启用或禁用词表项。",
+)
+async def batch_toggle(
+    payload: BatchToggleRequest,
+    service: BlacklistService = Depends(_get_service),
+) -> BatchToggleResponse:
+    updated_count, not_found_ids = service.batch_toggle(
+        ids=payload.ids,
+        enabled=payload.enabled,
+    )
+    return BatchToggleResponse(
+        updated_count=updated_count,
+        not_found_ids=not_found_ids,
+        version=service.version,
+    )

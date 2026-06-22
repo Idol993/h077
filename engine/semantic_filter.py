@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -10,8 +10,10 @@ import numpy as np
 from models.schemas import Category, HitItem, RiskLevel
 
 MODEL_NAME = "all-MiniLM-L6-v2"
-SEMANTIC_THRESHOLD = 0.82
+SEMANTIC_THRESHOLD_LOW = 0.82
+SEMANTIC_THRESHOLD_HIGH = 0.90
 TOP_K = 10
+MAX_SAMPLE_SENTENCES = 20
 
 
 @dataclass
@@ -20,7 +22,7 @@ class SemanticEntry:
     original_word: str
     category: Category
     level: RiskLevel
-    vector: Optional[np.ndarray] = None
+    sample_sentences: List[str] = field(default_factory=list)
 
 
 class SemanticFilter:
@@ -37,11 +39,13 @@ class SemanticFilter:
     def __init__(
         self,
         persist_directory: str = "./data/chroma",
-        threshold: float = SEMANTIC_THRESHOLD,
+        threshold_low: float = SEMANTIC_THRESHOLD_LOW,
+        threshold_high: float = SEMANTIC_THRESHOLD_HIGH,
     ) -> None:
         if getattr(self, "_initialized", False):
             return
-        self._threshold = threshold
+        self._threshold_low = threshold_low
+        self._threshold_high = threshold_high
         self._persist_directory = persist_directory
         self._model = None
         self._chroma_collection = None
@@ -50,7 +54,6 @@ class SemanticFilter:
         self._ready = False
         self._init_lock = threading.Lock()
         self._initialized = True
-        self._cosine = None
 
     def _ensure_model_loaded(self) -> None:
         if self._model is not None:
@@ -110,6 +113,14 @@ class SemanticFilter:
     def size(self) -> int:
         return self._size
 
+    @property
+    def threshold_low(self) -> float:
+        return self._threshold_low
+
+    @property
+    def threshold_high(self) -> float:
+        return self._threshold_high
+
     def clear(self) -> None:
         self._entries.clear()
         self._size = 0
@@ -136,12 +147,30 @@ class SemanticFilter:
         )
         return np.asarray(vectors, dtype=np.float32)
 
+    def _generate_augmentations(
+        self, word: str, sample_sentences: Optional[List[str]] = None
+    ) -> List[str]:
+        texts: List[str] = []
+        texts.append(word)
+        texts.append(f"含有{word}的内容")
+        texts.append(f"这个内容涉及{word}")
+        if len(word) >= 2:
+            spaced = " ".join(word)
+            texts.append(spaced)
+            texts.append(f"含有{spaced}的内容")
+        if sample_sentences:
+            for s in sample_sentences[:MAX_SAMPLE_SENTENCES]:
+                if s and s.strip():
+                    texts.append(s.strip())
+        return texts
+
     def add_word(
         self,
         word: str,
         category: Category,
         level: RiskLevel = RiskLevel.MEDIUM,
         word_id: Optional[int] = None,
+        sample_sentences: Optional[List[str]] = None,
     ) -> None:
         if not word:
             return
@@ -150,46 +179,40 @@ class SemanticFilter:
 
         entry_id = str(word_id if word_id is not None else len(self._entries) + 1)
 
-        variants = self._generate_variants(word)
-        texts_to_encode = [word] + variants
+        self.delete_by_id(int(entry_id), _bypass_lock=True)
+
+        texts_to_encode = self._generate_augmentations(word, sample_sentences)
         vectors = self._encode(texts_to_encode)
 
-        ids = [f"{entry_id}_0"]
-        documents = [word]
-        metadatas = [
-            {
-                "original_word": word,
-                "category": category.value,
-                "level": level.value,
-                "variant_idx": 0,
-                "entry_id": entry_id,
-            }
-        ]
-        vecs = [vectors[0].tolist()]
+        all_ids: List[str] = []
+        all_docs: List[str] = []
+        all_metas: List[dict] = []
+        all_vecs: List[List[float]] = []
 
-        for i, variant in enumerate(variants, start=1):
-            ids.append(f"{entry_id}_{i}")
-            documents.append(variant)
-            metadatas.append(
+        for vi, text in enumerate(texts_to_encode):
+            all_ids.append(f"{entry_id}_{vi}")
+            all_docs.append(text)
+            all_metas.append(
                 {
                     "original_word": word,
                     "category": category.value,
                     "level": level.value,
-                    "variant_idx": i,
+                    "variant_idx": vi,
                     "entry_id": entry_id,
                 }
             )
-            vecs.append(vectors[i].tolist())
+            all_vecs.append(vectors[vi].tolist())
 
         try:
             self._chroma_collection.upsert(
-                ids=ids, documents=documents, metadatas=metadatas, embeddings=vecs
+                ids=all_ids, documents=all_docs, metadatas=all_metas, embeddings=all_vecs
             )
             self._entries[entry_id] = SemanticEntry(
                 word_id=int(entry_id),
                 original_word=word,
                 category=category,
                 level=level,
+                sample_sentences=sample_sentences or [],
             )
             self._size = len(self._entries)
         except Exception:
@@ -197,7 +220,7 @@ class SemanticFilter:
 
     def build_from_list(
         self,
-        words: List[Tuple[str, Category, RiskLevel, Optional[int]]],
+        words: List[Tuple[str, Category, RiskLevel, Optional[int], Optional[List[str]]]],
     ) -> int:
         self._ensure_model_loaded()
         self._ensure_chroma_ready()
@@ -206,18 +229,17 @@ class SemanticFilter:
         if not words:
             return 0
 
-        batch_size = 32
+        batch_size = 64
         all_ids: List[str] = []
         all_docs: List[str] = []
         all_metas: List[dict] = []
         all_vectors: List[List[float]] = []
 
-        for idx, (word, category, level, word_id) in enumerate(words):
+        for idx, (word, category, level, word_id, samples) in enumerate(words):
             if not word:
                 continue
             entry_id = str(word_id if word_id is not None else idx + 1)
-            variants = self._generate_variants(word)
-            texts_to_encode = [word] + variants
+            texts_to_encode = self._generate_augmentations(word, samples)
             vectors = self._encode(texts_to_encode)
 
             for vi, text in enumerate(texts_to_encode):
@@ -239,6 +261,7 @@ class SemanticFilter:
                 original_word=word,
                 category=category,
                 level=level,
+                sample_sentences=samples or [],
             )
 
             if len(all_ids) >= batch_size:
@@ -268,15 +291,6 @@ class SemanticFilter:
         metas.clear()
         vecs.clear()
 
-    def _generate_variants(self, word: str) -> List[str]:
-        variants: List[str] = []
-        if len(word) >= 2:
-            for i in range(len(word) - 1):
-                variants.append(word[: i + 1] + "…" + word[i + 1 :])
-                variants.append(word[: i + 1] + "*" + word[i + 1 :])
-                variants.append(word[: i + 1] + "x" + word[i + 1 :])
-        return variants[:5]
-
     def match(self, text: str) -> List[HitItem]:
         hits: List[HitItem] = []
         if not text:
@@ -292,17 +306,18 @@ class SemanticFilter:
         if not snippets:
             return hits
 
-        batch_vecs = self._encode([s[0] for s in snippets]).tolist()
+        snippet_texts = [s[0] for s in snippets]
+        query_vecs = self._encode(snippet_texts).tolist()
 
         seen_entries = set()
 
         for snippet_idx, (snippet_text, snippet_start) in enumerate(snippets):
             try:
-                query_vec = [batch_vecs[snippet_idx]]
+                query_vec = [query_vecs[snippet_idx]]
                 results = self._chroma_collection.query(
                     query_embeddings=query_vec,
                     n_results=min(TOP_K, max(1, self._size)),
-                    include=["metadatas", "documents", "distances"],
+                    include=["metadatas", "distances"],
                 )
             except Exception:
                 continue
@@ -315,7 +330,7 @@ class SemanticFilter:
                 distance = results["distances"][0][i]
                 similarity = 1.0 - distance
 
-                if similarity >= self._threshold:
+                if similarity >= self._threshold_low:
                     entry_id = metadata.get("entry_id", "")
                     original_word = metadata.get("original_word", "")
                     category_str = metadata.get("category", "")
@@ -331,13 +346,17 @@ class SemanticFilter:
                     position = self._find_approx_position(
                         text, snippet_text, snippet_start
                     )
+                    matched_text = text[position : position + min(len(snippet_text), len(text) - position)]
 
                     hits.append(
                         HitItem(
-                            word=f"{original_word}(语义)",
+                            word=matched_text,
+                            canonical_word=original_word,
                             category=category,
                             position=position,
+                            length=len(matched_text),
                             source="semantic",
+                            match_type="semantic",
                             similarity=round(float(similarity), 4),
                         )
                     )
@@ -346,12 +365,12 @@ class SemanticFilter:
 
     def _split_into_snippets(self, text: str) -> List[Tuple[str, int]]:
         snippets: List[Tuple[str, int]] = []
-        if len(text) <= 128:
+        if len(text) <= 256:
             snippets.append((text, 0))
             return snippets
 
-        window_size = 128
-        step = 64
+        window_size = 256
+        step = 128
         for start in range(0, len(text), step):
             end = min(start + window_size, len(text))
             snippet = text[start:end]
@@ -368,7 +387,7 @@ class SemanticFilter:
             return idx
         return max(0, snippet_start)
 
-    def delete_by_id(self, entry_id: int) -> bool:
+    def delete_by_id(self, entry_id: int, _bypass_lock: bool = False) -> bool:
         if self._chroma_collection is None:
             return False
         try:
